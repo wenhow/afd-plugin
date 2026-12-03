@@ -1937,6 +1937,17 @@ producer/stage、图及 history 缺口按中优先级审查实施。阶段 U1 �
   - [ ] EP7.5：A5 验证串行 eager/Graph U2 的双 stage 与 Engram producer，覆盖独立 AFD 和 PD 的 D。
   - [x] EP7.6：接通串行 eager/Graph U2、DSpark N=1/2 和单节点 PD 的代码及验收入口。
   - [ ] EP7.7：在锁定原生依赖下复跑最终源码的 CPU 合约与完整 EngineArgs 矩阵。
+  - [x] EP7.8：在 A4/F4、TP1/DP4/EP4 接入 eager/Graph U2 多流，保留 native MoE 顺序、空 DP 参与和 Graph 回退。
+  - [ ] EP7.9：用 A5 原始权重验证 eager/Graph U2 多流与固定 DSpark，对照串行结果并采集 A/F timeline。
+    [A5 验收入口](../../../docs/npu/DSV41_A5_EP_VALIDATION_ZH.md#a5-验收-ep-u2-多流与-dspark)。
+
+2026-12-03 EP7.8 在 `feat/dsv41-flash-hccl-v030` 从 `cd11dfc` 开发。
+`python -X utf8 -B -m pytest -q -o addopts='' -p no:cacheprovider tests/unit`
+通过 1984 项，897 项因本机依赖/平台条件跳过。A5 launcher 与完整权重入口的本地回归通过
+66 项。Ruff、语法与 harness check/guard 通过，上游锁定对象与工作区保持只读。
+本机 Windows venv 缺 torch、torch-npu、vLLM 和 vLLM-Ascend。带锁定原生依赖的
+F stage/context 与 Graph 执行合约用 `tools/diagnostics/check_dsv41_full_checkpoint_cpu.py`
+复跑，EP7.7 保持待验。A5 实际通信、DSpark 输出和 timeline 归 EP7.9。
 
 架构与冻结证据见 [EP CPU 审查](evidence/ep-cpu-20261120/README.md)：1859 项 CPU
 合约、79 项本地诊断入口及原生/A/F 三组真实 EP EngineArgs 通过，无 NPU 初始化。

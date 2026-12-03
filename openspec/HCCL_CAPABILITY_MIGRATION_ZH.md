@@ -12,8 +12,9 @@
 路径；完整权重资格入口为 A4/F4、DP4/EP4，见
 [操作指导](../docs/npu/DSV41_A5_EP_VALIDATION_ZH.md)。该增量不改变 H01–H15 整项
 勾选或旧设备证据，进度仅记 [C7 的 EP1–EP7](changes/afd-hccl-full-parity/tasks.md)。
-EP 的 eager 和 FULL_DECODE_ONLY 入口支持 U1 及串行 U2/DBO，可组合固定
-DSpark N=1/2 和单节点 PD。PD 的 P 使用 eager/U1，D 可分别使用四种模式。
+EP 的 eager 和 FULL_DECODE_ONLY 入口支持 U1 及串行 U2/DBO，可组合固定 DSpark
+和单节点 PD。A4/F4、TP1/DP4/EP4 的 eager/Graph U2 多流已接入，真机待 EP7 验收。
+PD 的 P 使用 eager/U1，D 可分别使用四种模式。
 A5 完整权重验收按 [EP6 与 EP7](changes/afd-hccl-full-parity/tasks.md) 跟踪。
 
 按 [2026-11-19 目标澄清](ROADMAP_ZH.md#engram-priority)，近期先闭合原始量化 checkpoint

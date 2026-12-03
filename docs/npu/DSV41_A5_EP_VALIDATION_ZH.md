@@ -16,11 +16,12 @@ AFD 只传 BF16 hidden、FP32 router input、原始 IDs，并回传完整 MoE �
 同一原生 DP wave 可以混合 target 和 idle dummy；全局 plan 选择 target，
 各 A 保留自己的有效计数和 dummy 状态，A0 空闲也可协调；profile/warmup 仍严格一致。
 
-EP 资格入口支持 eager/U1、Graph/U1、串行 eager/U2 和串行 Graph/U2。
-Graph 使用 `FULL_DECODE_ONLY`。U2 使用原生 DBO，A/F 按 stage 串行推进，
-对应 `launch-plan.json` 中 `stream_overlap=false`。启动入口接受 `N=0`（关闭 DSpark）
-和固定 `N=1/2/5`，草稿只在 A 侧以 eager 运行，关闭 adaptive verification。
-PD 的 P 固定 eager/U1，D 使用上述四档。SP、EPLB 和 elastic EP 关闭。
+EP 资格入口支持 eager/U1、Graph/U1，以及 eager/Graph U2 的串行和多流配置。
+Graph 使用 `FULL_DECODE_ONLY`，U2 使用原生 DBO。`--stream-overlap 0` 选择串行对照，
+`--stream-overlap 1`（默认）在 A4/F4、TP1/DP4/EP4 的 U2 启用多流。
+启动入口接受 `N=0`（关闭 DSpark）和固定 `N=1/2/5`，草稿在 A 侧以 eager 运行，
+关闭 adaptive verification。PD 的 P 固定 eager/U1，D 使用上述四档。
+SP、EPLB 和 elastic EP 关闭。
 
 ## EP 功能验收（2026-11-24）
 
@@ -138,6 +139,42 @@ DSV41_VENDOR=/usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transfor
 A 侧使用原生 `cpu_offload=true, dp_shared_memory=true, embedding_across_dp=false`；
 F 在 native worker 构造前隔离 Engram。需要足够 host RAM 和原生 DP 共享内存容量；
 专家分片约为四分之一的估算不替代完整 HBM 峰值实测。
+
+## A5 验收 EP U2 多流与 DSpark
+
+单套八卡上顺序执行。每档先跑 `--stream-overlap 0` 的同配置对照，再跑多流。
+先用固定 `N=1`，需要验其他档位时替换 `N`。完整权重与启动预检沿用上节。
+
+```bash
+(
+  set -e
+  N=1
+  mkdir -p results
+  run_root=$(mktemp -d results/ep-u2-overlap.XXXXXX)
+  for mode in eager-u2 graph-u2; do
+    for overlap in 0 1; do
+      "$DSV41_PY" -B tools/diagnostics/run_dsv41_full_checkpoint.py \
+        --model "$DSV41_MODEL" --transformer-vendor "$DSV41_VENDOR" \
+        --expert-parallel --ep-functional-only --mode "$mode" --spec-tokens "$N" \
+        --stream-overlap "$overlap" --attention-stop-signal SIGUSR2 \
+        --attention-devices 0,1,2,3 --ffn-devices 4,5,6,7 \
+        --output-root "$run_root/$mode-$overlap" --run
+    done
+  done
+)
+```
+
+- 检查 13 条请求、取消后继续、`clean_shutdown` 和 DSpark 实际草稿接受/拒绝及后续解码。
+  使用两档 `request-matrix.json` 和原始响应核对逐 token 输出，记录有差异的请求与首个分叉位置。
+- eager 多流档在 `summary.json` 检查 `eager_u2_verification.passed` 和 `execution=eager-streamed`。
+  它要求同一 live parent 的八个 rank 都完成两 stage 的提交和消费。
+- Graph 多流档检查 A/F 启动记录的 `negotiated.graph_exchange_order=cross_layer_v1`，
+  以及 `graph_verification.passed` 记录的双 stage 捕获、回放和运行期 eager 回退。
+  回退使用各 rank 实际计数和串行传输，F 仍按相同顺序进入原生 MoE。
+- 按 [profiler 指导](DSV41_A5_PROFILER_VALIDATION_ZH.md) 采集覆盖 live U2 或 Graph/U2
+  replay 的 A/F 设备 timeline。按 rank 和 stream 核对 A/F HCCL 收发与另一 stage 的
+  计算时段确有交叠，并确认 F 的原生 EP 集合通信按 `(layer, stage)` 顺序提交。
+  保留 A/F trace、日志及串行对照。同一事务的 host enqueue 日志用于定位设备时间段。
 
 ## N=5 原生对照与 AFD 验证
 

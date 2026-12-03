@@ -239,7 +239,6 @@ def make_plan(
     ):
         raise ValueError("require four distinct devices per role and valid ports")
     port_options = ("--port", "--master-port", "--data-parallel-rpc-port")
-    stream_overlap = stream_overlap and not (expert_parallel and u2)
     width = spec_tokens + 1
     for role, settings in plan["roles"].items():
         argv, env = settings["argv"], settings["environment"]
@@ -1111,7 +1110,7 @@ def main() -> int:
     parser.add_argument(
         "--expert-parallel",
         action="store_true",
-        help="qualify TP1/DP4/EP4 on both roles with serial U2 exchange",
+        help="qualify TP1/DP4/EP4 on both roles",
     )
     parser.add_argument("--pd-role", choices=("producer", "consumer"))
     parser.add_argument("--engine-id")

@@ -94,7 +94,9 @@ def run_multi_api_server():
                 self.assertEqual(events[3]["status"], {"SigIgn": "00000002"})
 
 
-def write_ep_graph_logs(directory, max_stages, *, missing_replay_rank=False):
+def write_ep_graph_logs(
+    directory, max_stages, *, missing_replay_rank=False, stream_overlap=False
+):
     startup_prefix = "AFD HCCL session configuration: "
     stage_prefix = "AFD HCCL stage diagnostic: "
     for role in ("attention", "ffn"):
@@ -106,11 +108,11 @@ def write_ep_graph_logs(directory, max_stages, *, missing_replay_rank=False):
                 "world_rank": rank + (2 if role == "attention" else 0),
                 "local_device": rank,
                 "configured.AFD_HCCL_EAGER_U2_STREAM_OVERLAP": False,
-                "configured.AFD_HCCL_GRAPH_U2_COMPUTE_OVERLAP": False,
-                "configured.AFD_HCCL_GRAPH_U2_HYBRID_DAG": False,
-                "configured.AFD_HCCL_GRAPH_U2_ATTENTION_THREE_STREAM": False,
-                "configured.AFD_HCCL_GRAPH_U2_FFN_RECV_STREAM": False,
-                "configured.AFD_HCCL_GRAPH_U2_FFN_CROSS_LAYER": False,
+                "configured.AFD_HCCL_GRAPH_U2_COMPUTE_OVERLAP": stream_overlap,
+                "configured.AFD_HCCL_GRAPH_U2_HYBRID_DAG": stream_overlap,
+                "configured.AFD_HCCL_GRAPH_U2_ATTENTION_THREE_STREAM": stream_overlap,
+                "configured.AFD_HCCL_GRAPH_U2_FFN_RECV_STREAM": stream_overlap,
+                "configured.AFD_HCCL_GRAPH_U2_FFN_CROSS_LAYER": stream_overlap,
                 "configured.AFD_HCCL_STAGE_DIAGNOSTICS": True,
                 "configured.AFD_HCCL_FFN_COMPUTE_SYNC_DIAGNOSTICS": False,
             }
@@ -122,6 +124,9 @@ def write_ep_graph_logs(directory, max_stages, *, missing_replay_rank=False):
                 "negotiated.attention_size": 2,
                 "negotiated.ffn_size": 2,
                 "negotiated.graph_execution_version": 1,
+                "negotiated.graph_exchange_order": "cross_layer_v1"
+                if stream_overlap
+                else "stage_serial",
                 "negotiated.max_stages": max_stages,
             }
             lines.append(f"{startup_prefix}{startup!r}")
@@ -292,14 +297,18 @@ class TestEpGraphLogVerification(unittest.TestCase):
             self.assertEqual(code, 1)
 
     def test_reports_capture_replay_and_runtime_eager_from_complete_logs(self):
-        for max_stages in (1, 2):
+        for max_stages, stream_overlap in ((1, False), (2, False), (2, True)):
             with (
-                self.subTest(max_stages=max_stages),
+                self.subTest(max_stages=max_stages, stream_overlap=stream_overlap),
                 tempfile.TemporaryDirectory() as tmp,
             ):
                 directory = Path(tmp)
-                write_ep_graph_logs(directory, max_stages)
-                result = load_launcher().verify_ep_graph_run(directory, 2, max_stages)
+                write_ep_graph_logs(
+                    directory, max_stages, stream_overlap=stream_overlap
+                )
+                result = load_launcher().verify_ep_graph_run(
+                    directory, 2, max_stages, stream_overlap=stream_overlap
+                )
                 self.assertEqual(
                     result["transactions"],
                     {phase: [phase] for phase in ("capture", "replay", "eager")},
@@ -313,6 +322,15 @@ class TestEpGraphLogVerification(unittest.TestCase):
             write_ep_graph_logs(directory, 2, missing_replay_rank=True)
             with self.assertRaisesRegex(ValueError, "replay: missing participant.*ffn"):
                 load_launcher().verify_ep_graph_run(directory, 2, 2)
+
+    def test_cross_layer_run_rejects_serial_startup_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            write_ep_graph_logs(directory, 2)
+            with self.assertRaisesRegex(ValueError, "graph_exchange_order"):
+                load_launcher().verify_ep_graph_run(
+                    directory, 2, 2, stream_overlap=True
+                )
 
 
 def write_ep_eager_u2_logs(directory, *, runtime="complete"):
@@ -333,6 +351,7 @@ def write_ep_eager_u2_logs(directory, *, runtime="complete"):
 
 def ep_eager_u2_records(role, rank, transaction, variant):
     attention = role == "attention"
+    streamed = variant == "streamed"
     progress = {
         "role": role,
         "role_rank": rank,
@@ -343,10 +362,10 @@ def ep_eager_u2_records(role, rank, transaction, variant):
         "phase": "eager",
         "num_stages": 2,
         "boundary": "host_enqueue",
-        "actual.mode": "eager-streamed" if variant == "streamed" else "serial",
-        "actual.compute_stream": "parent",
-        "actual.send_stream": "parent",
-        "actual.recv_stream": "parent",
+        "actual.mode": "eager-streamed" if streamed else "serial",
+        "actual.compute_stream": "compute" if streamed else "parent",
+        "actual.send_stream": "send" if streamed else "parent",
+        "actual.recv_stream": "recv" if streamed else "parent",
         "in_profile_run": variant == "profile",
         "is_warmup": variant == "warmup",
         "layer": 42,
@@ -354,13 +373,24 @@ def ep_eager_u2_records(role, rank, transaction, variant):
     operations = (
         ("compute", "send", "recv") if attention else ("recv", "compute", "send")
     )
+    if streamed:
+        operations = (
+            ("compute", "send_post", "recv_post")
+            if attention
+            else ("recv_post", "loan_wait", "compute", "send_post")
+        )
     for stage in (0, 1):
         if variant == "missing-stage" and (role, rank, stage) == ("ffn", 3, 1):
             continue
         for operation in operations:
             yield {**progress, "event": f"{operation}_returned", "stage": stage}
     if attention:
+        if streamed:
+            for stage in (0, 1):
+                yield {**progress, "event": "loan_wait_returned", "stage": stage}
         yield {**progress, "event": "collapse_returned", "stage": 1}
+    if streamed:
+        yield {**progress, "event": "parent_finish_returned", "stage": 0}
 
 
 class TestEpEagerU2LogVerification(unittest.TestCase):
@@ -395,6 +425,16 @@ class TestEpEagerU2LogVerification(unittest.TestCase):
             windows = write_ep_eager_u2_logs(directory, runtime="streamed")
             with self.assertRaisesRegex(ValueError, "actual.mode.*serial"):
                 load_launcher().verify_ep_eager_u2_run(directory, 4, windows)
+
+    def test_streamed_route_requires_posts_loans_and_parent_completion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            windows = write_ep_eager_u2_logs(directory, runtime="streamed")
+            result = load_launcher().verify_ep_eager_u2_run(
+                directory, 4, windows, stream_overlap=True
+            )
+            self.assertEqual(result["execution"], "eager-streamed")
+            self.assertEqual(result["transactions"], {"live": 42})
 
 
 def completion(*, mismatch=None, prompt=(1, 2, 3)):

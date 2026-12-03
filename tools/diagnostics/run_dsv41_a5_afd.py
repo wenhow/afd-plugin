@@ -197,7 +197,11 @@ def _verify_graph_parent(
 
 
 def verify_ep_graph_run(
-    directory: Path, role_size: JSONValue, max_stages: int
+    directory: Path,
+    role_size: JSONValue,
+    max_stages: int,
+    *,
+    stream_overlap: bool = False,
 ) -> dict[str, JSONValue]:
     """Check all-rank capture, replay and runtime eager host boundaries."""
     if type(role_size) is not int or role_size < 1:
@@ -242,6 +246,19 @@ def verify_ep_graph_run(
                     for key in HCCL_GRAPH_CONFIGURED_FIELDS
                 ):
                     raise ValueError(f"{coordinate}: missing Graph startup settings")
+                if stream_overlap:
+                    _check_graph_fields(
+                        record,
+                        {
+                            "negotiated.graph_exchange_order": "cross_layer_v1",
+                            **{
+                                key: True
+                                for key in HCCL_GRAPH_CONFIGURED_FIELDS
+                                if key.startswith("configured.AFD_HCCL_GRAPH_U2_")
+                            },
+                        },
+                        str(coordinate),
+                    )
                 start[coordinate] = record
                 continue
             if coordinate not in start:
@@ -337,8 +354,10 @@ def verify_ep_eager_u2_run(
     directory: Path,
     role_size: JSONValue,
     request_windows: dict[str, tuple[int, int]],
+    *,
+    stream_overlap: bool = False,
 ) -> dict[str, JSONValue]:
-    """Require one serial two-stage model parent for the HTTP requests on every rank."""
+    """Require the selected two-stage executor on every rank during requests."""
     if type(role_size) is not int or role_size < 1:
         raise ValueError("eager U2 role size must be a positive integer")
     stages = (0, 1)
@@ -346,9 +365,26 @@ def verify_ep_eager_u2_run(
         "attention": ("compute_returned", "send_returned", "recv_returned"),
         "ffn": ("recv_returned", "compute_returned", "send_returned"),
     }
+    execution = "eager-streamed" if stream_overlap else "serial"
+    if stream_overlap:
+        role_events = {
+            "attention": (
+                "compute_returned",
+                "send_post_returned",
+                "recv_post_returned",
+            ),
+            "ffn": (
+                "recv_post_returned",
+                "loan_wait_returned",
+                "compute_returned",
+                "send_post_returned",
+            ),
+        }
     transactions: dict[str, dict[tuple[str, int], list[GraphLogRecord]]] = {}
     sources: dict[str, JSONValue] = {}
     for role, events in role_events.items():
+        if stream_overlap:
+            events += ("loan_wait_returned", "parent_finish_returned")
         path = directory / f"{role}-server.log"
         start, end = request_windows[role]
         if not 0 <= start < end:
@@ -391,10 +427,10 @@ def verify_ep_eager_u2_run(
                     "world_rank": rank + role_size * int(role == "attention"),
                     "num_stages": len(stages),
                     "boundary": "host_enqueue",
-                    "actual.mode": "serial",
-                    "actual.compute_stream": "parent",
-                    "actual.send_stream": "parent",
-                    "actual.recv_stream": "parent",
+                    "actual.mode": execution,
+                    "actual.compute_stream": "compute" if stream_overlap else "parent",
+                    "actual.send_stream": "send" if stream_overlap else "parent",
+                    "actual.recv_stream": "recv" if stream_overlap else "parent",
                 },
                 f"{transaction}/{role}/{rank}",
             )
@@ -420,7 +456,11 @@ def verify_ep_eager_u2_run(
                 (stage, event) for stage in stages for event in role_events[role]
             ]
             if role == "attention":
+                if stream_overlap:
+                    expected.extend((stage, "loan_wait_returned") for stage in stages)
                 expected.append((stages[-1], "collapse_returned"))
+            if stream_overlap:
+                expected.append((0, "parent_finish_returned"))
             observed = [
                 (record["stage"], record["event"])
                 for record in records
@@ -432,10 +472,11 @@ def verify_ep_eager_u2_run(
             completed[transaction] = final_layer
     if not completed:
         raise ValueError(
-            "no live serial eager U2 parent completed both stages on every rank"
+            f"no live {execution} eager U2 parent completed both stages on every rank"
         )
     return {
         "passed": True,
+        "execution": execution,
         "world_ranks": list(range(len(coordinates))),
         "transactions": completed,
         "request_log_windows": sources,
@@ -1279,6 +1320,7 @@ def run_candidate(
         and plan.get("request_suite") != "repeatability"
     )
     graph_stages = 2 if plan.get("mode") == "graph-u2" else 1
+    stream_overlap = plan.get("stream_overlap") is True
     try:
         check_resources(directory, plan)
         roles = plan["roles"]
@@ -1383,7 +1425,10 @@ def run_candidate(
         if ffn is not None and verify_graph:
             try:
                 graph_report = verify_ep_graph_run(
-                    directory, plan["native_dp_size"], graph_stages
+                    directory,
+                    plan["native_dp_size"],
+                    graph_stages,
+                    stream_overlap=stream_overlap and graph_stages == 2,
                 )
             except (OSError, ValueError, KeyError):
                 # A dummy transaction may still be appending to a server log.
@@ -1399,7 +1444,10 @@ def run_candidate(
                     for child in (attention, ffn)
                 }
                 result["eager_u2_verification"] = verify_ep_eager_u2_run(
-                    directory, plan["native_dp_size"], request_windows
+                    directory,
+                    plan["native_dp_size"],
+                    request_windows,
+                    stream_overlap=stream_overlap,
                 )
             except (OSError, ValueError, KeyError) as error:
                 result["eager_u2_verification"] = {"passed": False, "error": str(error)}
@@ -1503,6 +1551,7 @@ def run_candidate(
                     directory,
                     plan["native_dp_size"],
                     graph_stages,
+                    stream_overlap=stream_overlap and graph_stages == 2,
                 )
             except (OSError, ValueError, KeyError) as error:
                 result["graph_verification"] = {"passed": False, "error": str(error)}

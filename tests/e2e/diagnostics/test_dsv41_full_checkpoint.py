@@ -174,30 +174,33 @@ class TestFullCheckpointPlans(unittest.TestCase):
                     **options,
                 )
 
-    def test_ep_graph_u2_keeps_consumer_draft_and_serial_exchange(self):
-        plan = load_driver().make_plan(
-            Path("/model"),
-            Path("/vendor"),
-            ROOT,
-            mode="graph-u2",
-            spec_tokens=2,
-            expert_parallel=True,
-            pd_role="consumer",
-        )
-        for role in plan["roles"].values():
-            self.assertIn("--enable-dbo", role["argv"])
-            self.assertEqual(
-                role["environment"]["AFD_HCCL_GRAPH_U2_COMPUTE_OVERLAP"], "0"
-            )
-            extra = json.loads(
-                role["argv"][role["argv"].index("--additional-config") + 1]
-            )
-            self.assertEqual(
-                extra["afd"]["connector_extra_config"].get(
-                    "graph_exchange_order", "stage_serial"
-                ),
-                "stage_serial",
-            )
+    def test_ep_graph_u2_keeps_consumer_draft_in_both_exchange_modes(self):
+        for overlap, order in ((False, "stage_serial"), (True, "cross_layer_v1")):
+            with self.subTest(overlap=overlap):
+                plan = load_driver().make_plan(
+                    Path("/model"),
+                    Path("/vendor"),
+                    ROOT,
+                    mode="graph-u2",
+                    spec_tokens=2,
+                    expert_parallel=True,
+                    pd_role="consumer",
+                    stream_overlap=overlap,
+                )
+                for role in plan["roles"].values():
+                    argv = role["argv"]
+                    self.assertIn("--enable-dbo", argv)
+                    self.assertEqual(
+                        role["environment"]["AFD_HCCL_GRAPH_U2_COMPUTE_OVERLAP"],
+                        str(int(overlap)),
+                    )
+                    extra = json.loads(argv[argv.index("--additional-config") + 1])
+                    self.assertEqual(
+                        extra["afd"]["connector_extra_config"].get(
+                            "graph_exchange_order", "stage_serial"
+                        ),
+                        order,
+                    )
 
     def test_ep_graph_u1_plan_keeps_tp1_dp4_and_fixed_decode_capture(self):
         plan = load_driver().make_plan(
@@ -890,6 +893,8 @@ class TestFullCheckpointRequests(unittest.TestCase):
                     "--ep-functional-only",
                     "--mode",
                     mode,
+                    "--stream-overlap",
+                    "1",
                     "--attention-stop-signal",
                     "SIGUSR2",
                     "--run",
@@ -903,7 +908,7 @@ class TestFullCheckpointRequests(unittest.TestCase):
                     self.assertTrue(plan["ep_functional_only"])
                     self.assertEqual(plan["request_suite"], "ep-rank-matrix-v2")
                     self.assertEqual(plan["attention_stop_signal"], "SIGUSR2")
-                    self.assertFalse(plan["stream_overlap"])
+                    self.assertTrue(plan["stream_overlap"])
                     attention = plan["roles"]["attention"]
                     self.assertIn(
                         "afd_plugin.entrypoints.dsv41_ep_stack", attention["argv"]
@@ -912,7 +917,21 @@ class TestFullCheckpointRequests(unittest.TestCase):
                         attention["environment"]["AFD_DSV41_EP_SHUTDOWN_RELAY"], "1"
                     )
                     for role in plan["roles"].values():
-                        self.assertIn("--enable-dbo", role["argv"])
+                        argv = role["argv"]
+                        self.assertIn("--enable-dbo", argv)
+                        self.assertEqual(
+                            role["environment"]["AFD_HCCL_EAGER_U2_STREAM_OVERLAP"], "1"
+                        )
+                        extra = json.loads(argv[argv.index("--additional-config") + 1])
+                        order = extra["afd"]["connector_extra_config"].get(
+                            "graph_exchange_order", "stage_serial"
+                        )
+                        self.assertEqual(
+                            order,
+                            "cross_layer_v1"
+                            if plan["mode"] == "graph-u2"
+                            else "stage_serial",
+                        )
                     result = request_runner(directory, reference)
                     self.assertTrue(result["passed"])
                     self.assertEqual(len(result["requests"]), 13)

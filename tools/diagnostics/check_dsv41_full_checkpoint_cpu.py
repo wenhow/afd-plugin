@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 TEST_PATHS = (
     "tests/unit/connectors/npu/test_hccl_config.py",
+    "tests/unit/connectors/npu/test_hccl_staged.py",
     "tests/unit/connectors/npu/test_hccl_staged_transport.py",
     "tests/unit/v1/worker/npu/test_hccl_v41_ffn_runner.py",
     "tests/unit/entrypoints/test_npu_ffn.py",
@@ -21,6 +22,9 @@ TEST_PATHS = (
     "tests/unit/connectors/npu/test_hccl_eager_pipeline.py",
     "tests/unit/connectors/npu/test_hccl_graph_stage.py",
     "tests/unit/v1/worker/npu/test_hccl_v41_ffn_eager.py",
+    "tests/unit/v1/worker/npu/test_hccl_v41_ffn_graph.py",
+    "tests/unit/v1/worker/npu/test_hccl_v41_graph_service.py",
+    "tests/unit/v1/worker/npu/test_hccl_v41_ubatch_runner.py",
     "tests/unit/compat/npu/test_engram_history.py",
     "tests/unit/compat/npu/test_feature_validation.py",
     "tests/unit/compat/npu/test_kv_layout_connector.py",

@@ -173,3 +173,24 @@ EP Mooncake D 强制保留原生同步，其余配置调用锁定实现。后续
 可按 EP 消费者保留 target/draft 同步，移除该作用域。正常 decode 的串行
 stage 无额外 stream/event；stage padding、第二次同步及 PD 数据传输的
 设备耗时由 A5 测量。
+
+## EP4 + HCCL U2 多流
+
+在 A4/F4、TP1/DP4/EP4 使用现有 eager pipeline 和 Graph exchange order 协商。
+HELLO 继续要求所有 peer 匹配执行模式。其余 EP 宽度继续使用串行 U2。
+eager U2 在同一层后续 stage 的 A/F 收发与当前 stage 的计算之间建立流水，
+F 的所有原生 MoE 调用仍由一条 compute stream 逐层、逐 stage 提交。F 从
+全局 plan 为每个 stage 构造完整 DP padded-token 向量，局部零有效行参与 EP，
+只跳过全局空 stage。F 在 compute stream 把 native 输出复制到 stage 专有存储，
+send 依赖该复制完成，下一次 MoE 可以复用原生工作区。
+
+Graph/U2 复用现有 `bulk_v1` 与 `cross_layer_v1` 的 A/F 通信顺序和 parent/compute
+事件。FFN compute frontier 保持同一 `(layer, stage)` 顺序，Graph warmup、capture
+与 replay 沿用同一固定策略。对照锁定 Ascend `7e37e29a` 的
+`NPUPlatform.set_additional_forward_context`，为各 F stage 保留独立 MC2 mask，
+避免另一 stage 更新原生共享 mask 时覆盖捕获输入。额外设备存储为每个 U2 Graph
+bucket 的两份 mask，大小随子批 padded 行数增长。
+
+Graph miss 仍在 native 输入/Engram 准备前统一决定回退，重新协调 DP 几何，
+采用串行 eager 传输并保持相同的 F 集合通信顺序。DSpark 运行在 A 侧，复用
+现有 target aux 和原生 draft/采样生命周期。A5 完整权重和 timeline 按 EP7 验收。
