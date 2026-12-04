@@ -496,6 +496,14 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def vendor_search_path(variable: str, path: Path) -> str:
+    current = os.environ.get(variable, "")
+    entry = str(path)
+    if entry in current.split(":"):
+        return current
+    return f"{entry}:{current}" if current else entry
+
+
 def make_plan(model: Path, vendor: Path, repo: Path) -> dict[str, JSONValue]:
     common = [
         "--tensor-parallel-size",
@@ -571,17 +579,9 @@ def make_plan(model: Path, vendor: Path, repo: Path) -> dict[str, JSONValue]:
         "OMP_NUM_THREADS": "10",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
         "PYTHONUNBUFFERED": "1",
-        "ASCEND_CUSTOM_OPP_PATH": str(vendor)
-        + (
-            ":" + os.environ["ASCEND_CUSTOM_OPP_PATH"]
-            if os.environ.get("ASCEND_CUSTOM_OPP_PATH")
-            else ""
-        ),
-        "LD_LIBRARY_PATH": str(vendor / "op_api/lib")
-        + (
-            ":" + os.environ["LD_LIBRARY_PATH"]
-            if os.environ.get("LD_LIBRARY_PATH")
-            else ""
+        "ASCEND_CUSTOM_OPP_PATH": vendor_search_path("ASCEND_CUSTOM_OPP_PATH", vendor),
+        "LD_LIBRARY_PATH": vendor_search_path(
+            "LD_LIBRARY_PATH", vendor / "op_api/lib"
         ),
     }
     roles: dict[str, JSONValue] = {}

@@ -1043,7 +1043,7 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
                     dummy_run=dummy_run,
                     diagnostics=self.hccl_v41_diagnostics,
                 )
-                with execution.scope():
+                with execution.scope(scheduler_output=scheduler_output):
                     output = super().execute_model(
                         scheduler_output,
                         intermediate_tensors,

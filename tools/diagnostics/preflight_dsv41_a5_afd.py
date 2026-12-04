@@ -62,6 +62,7 @@ class PreflightProfile:
     index_sha256: str
     shard_count: int
     sources: tuple[SourceIdentity, ...]
+    supported_python: tuple[tuple[int, int], ...] = ((3, 11),)
 
 
 # Both bounded source closures match .agents/dsv41/sources.lock.json.
@@ -336,11 +337,11 @@ def collect_preflight(
     repo_root: Path,
     *,
     profile: PreflightProfile = DEFAULT_PROFILE,
-    expected_python: tuple[int, int] = (3, 11),
+    expected_python: tuple[int, int] | None = None,
 ) -> dict[str, JSONValue]:
-    """Collect one report; injected profiles/version are for CPU fixtures only.
+    """Collect one report using the selected profile's runtime requirements.
 
-    The production CLI exposes no identity or version relaxation switches.
+    The expected_python override is for CPU fixtures.
     """
     model, repo_root = model.resolve(), repo_root.resolve()
     errors: list[JSONValue] = []
@@ -360,10 +361,14 @@ def collect_preflight(
             "scope": "Bounded file identities only, not whole-revision equivalence",
         },
     }
-    if sys.version_info[:2] != expected_python:
-        errors.append(
-            f"candidate requires Python {expected_python[0]}.{expected_python[1]}"
+    supported_python = (
+        profile.supported_python if expected_python is None else (expected_python,)
+    )
+    if sys.version_info[:2] not in supported_python:
+        supported_versions = " or ".join(
+            f"{major}.{minor}" for major, minor in supported_python
         )
+        errors.append(f"candidate requires Python {supported_versions}")
     try:
         report["checkpoint"] = checkpoint = inspect_checkpoint(model, profile)
         if not checkpoint["passed"]:

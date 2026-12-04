@@ -325,12 +325,17 @@ def test_scoped_patch_preserves_upstream_signature(hook):  # long-test: shared t
 
         from afd_plugin.v1.worker.npu.hccl_v41_execution import HcclV41Execution
         from tests.unit.fakes.deepseek_v41 import ParentEngramState
+        from tests.unit.fakes.vllm_config import npu_vllm_config
 
         target = object.__new__(UBatchRunner)
         # Keep a stable bound-method alias so restoration can use the table's
         # identity assertion as well as its exact signature comparison.
         target.prepare = target.prepare
-        owner = SimpleNamespace(model_state=ParentEngramState({}), ubatch_runner=target)
+        owner = SimpleNamespace(
+            model_state=ParentEngramState({}),
+            ubatch_runner=target,
+            vllm_config=npu_vllm_config(connector="P2pHcclAFDConnector"),
+        )
         symbol = "prepare"
         scope = HcclV41Execution(
             owner,

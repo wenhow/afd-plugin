@@ -10,7 +10,7 @@ Remove when upstream supports Ascend child inputs, streams and cancellation.
 """
 
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -261,13 +261,16 @@ def use_npu_ubatch_factory(
 
 
 @contextmanager
-def use_async_cam_dbo_dispatch() -> Iterator[None]:
-    """Extend native threshold selection to Async CAM Attention DP=1."""
+def use_async_cam_dbo_dispatch(
+    *, keep_chunked_prefill: Callable[[], bool] | None = None
+) -> Iterator[None]:
+    """Apply local DP1 thresholds and allow an opt-in prefill veto before DP sync."""
     original_dispatch = model_runner.dispatch_cg_and_sync_dp
 
     # Patch reason: native dispatch returns early at DP=1 before DBO selection.
-    # Patch functionality: apply native eligibility and thresholds at DP=1;
-    # native dispatch continues to own every DP>1 descriptor.
+    # Patch functionality: apply native eligibility and thresholds at DP=1.
+    # A V4.1 DSpark caller may veto a single prefill's split before the native
+    # DP agreement. Native dispatch owns every DP>1 descriptor.
     # Signature matches dispatch_cg_and_sync_dp at ced6857a.
     # Delegation exception: native descriptor/threshold selection stays upstream.
     # Removal plan: remove when native dispatch supports local DP=1 DBO.
@@ -286,6 +289,15 @@ def use_async_cam_dbo_dispatch() -> Iterator[None]:
         uniform_decode: bool = False,
         dp_sync: DPSyncState | None = None,
     ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
+        # ### PATCH START: preserve the native chunk of a single DSpark prefill
+        if (
+            allow_ubatching
+            and num_reqs == 1
+            and keep_chunked_prefill is not None
+            and keep_chunked_prefill()
+        ):
+            allow_ubatching = False
+        # ### PATCH END: preserve the native chunk of a single DSpark prefill
         desc, sync = original_dispatch(
             cudagraph_manager,
             num_reqs,

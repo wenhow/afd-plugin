@@ -52,6 +52,7 @@ DEFAULT_KV_PORT = 14579
 TP4_HEAD_ADAPTER = "tp4-query-16-to-64-v1"
 FULL_CHECKPOINT_PROFILE = replace(
     DEFAULT_PROFILE,
+    supported_python=((3, 11), (3, 12)),
     sources=DEFAULT_PROFILE.sources
     + (
         SourceIdentity(
@@ -924,6 +925,14 @@ def run_requests(
     ):
         report["passed"] = False
         report["error"] = "trace missing steps or stage layout; see long-request trace"
+    if not trace_dspark_first_wave:
+        path = directory / f"request-{request_index:02d}" / "response.json"
+        long_output = json.loads(path.read_bytes())["choices"][0]["token_ids"]
+        if long_output and all(token_id == 1 for token_id in long_output):
+            report["passed"] = False
+            report["error"] = "fixed long request returned only token ID 1"
+            launch.save_json(directory / "request-matrix.json", report)
+            return report
     launch.save_json(directory / "request-matrix.json", report)
     if trace_dspark_first_wave or trace_dspark_long_request:
         return report
