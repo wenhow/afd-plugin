@@ -650,6 +650,7 @@ def make_plan(model: Path, vendor: Path, repo: Path) -> dict[str, JSONValue]:
         "roles": roles,
         "scope": "A5 A4/F4 TP4 eager/U1, DSpark off, one 32-token request",
         "physical_devices": list(range(8)),
+        "ffn_role_size": 4,
         "full_model_qualification": False,
         "ports": [
             API_PORT,
@@ -1371,7 +1372,10 @@ def run_candidate(
         attention_environment = roles["attention"]["environment"]
         trace_ep_graph = attention_environment.get(EP_GRAPH_TRACE_ENV) == "1"
         trace_shutdown = (
-            trace_ep_graph or ep_functional_only or plan.get("ep_diagnostics") is True
+            trace_ep_graph
+            or ep_functional_only
+            or plan.get("ep_diagnostics") is True
+            or "attention_stop_signal" in plan
         )
         if trace_shutdown:
             stack_directory = directory.resolve() / (
@@ -1489,7 +1493,10 @@ def run_candidate(
         for child in owner.processes:
             child.stream.close()
         forced = []
-        if ffn is not None or plan.get("request_suite") == "ep-shutdown-smoke":
+        if ffn is not None or plan.get("request_suite") in (
+            "ep-shutdown-smoke",
+            "pd-producer",
+        ):
             logs = {child.role: child.text() for child in owner.processes}
             forced = [
                 pattern
@@ -1514,7 +1521,7 @@ def run_candidate(
                     marks[key]
                     for key in ("peer_stop", "engine_cleanup", "launcher_exit")
                 )
-                and marks["worker_ranks"] == [0, 1, 2, 3]
+                and marks["worker_ranks"] == list(range(plan["ffn_role_size"]))
                 and not forced
                 and not owner.forced_cleanup
                 and not result["survivors"]

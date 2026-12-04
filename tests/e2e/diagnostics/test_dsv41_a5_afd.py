@@ -33,6 +33,22 @@ def load_launcher():
         return importlib.import_module("run_dsv41_a5_afd")
 
 
+class TestVendorLaunchEnvironment(unittest.TestCase):
+    def test_probe_vendor_keeps_its_position_in_the_activated_search_paths(self):
+        launcher = load_launcher()
+        first, vendor = Path("ascend"), Path("ds41")
+        paths = {
+            "ASCEND_CUSTOM_OPP_PATH": f"{first}:{vendor}",
+            "LD_LIBRARY_PATH": f"{first / 'op_api/lib'}:{vendor / 'op_api/lib'}",
+        }
+        with patch.dict(os.environ, paths):
+            plan = launcher.make_plan(Path("/model"), vendor, ROOT)
+        for role in plan["roles"].values():
+            self.assertEqual(
+                {name: role["environment"][name] for name in paths}, paths
+            )
+
+
 class TestAttentionStop(unittest.TestCase):
     def test_relay_uses_native_serve_callback_after_signal_registration_changes(self):
         namespace = {
@@ -209,6 +225,7 @@ class TestEpGraphLogVerification(unittest.TestCase):
             "request_suite": "ep-rank-matrix-v2",
             "expert_parallel": True,
             "native_dp_size": 2,
+            "ffn_role_size": 2,
             "physical_devices": list(range(4)),
             "repo_root": str(ROOT),
             "roles": {
@@ -230,6 +247,35 @@ class TestEpGraphLogVerification(unittest.TestCase):
             ),
         ):
             yield launcher, owner, plan
+
+    def test_two_ffn_cleanup_markers_cover_a_two_rank_launch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            write_ep_graph_logs(directory, 1)
+            with self.graph_u1_services(directory) as (launcher, owner, plan):
+                plan["mode"] = "eager-u1"
+                with (directory / "ffn-server.log").open("a", encoding="utf-8") as log:
+                    for marker in (
+                        launcher.PEER_STOP, launcher.ENGINE_CLEAN, launcher.F_EXIT
+                    ):
+                        log.write(f"{marker}\n")
+                    for rank in range(2):
+                        log.write(f"AFD HCCL FFN worker cleanup complete; rank={rank}.\n")
+                owner.forced_cleanup = False
+                for child in owner.processes:
+                    child.process = SimpleNamespace(returncode=0, poll=lambda: 0)
+                code = launcher.run_candidate(
+                    plan,
+                    directory,
+                    Path("/vendor"),
+                    1,
+                    None,
+                    request_runner=lambda *_: {"passed": True},
+                )
+            report = json.loads((directory / "summary.json").read_bytes())
+            self.assertTrue(report["clean_shutdown"])
+            self.assertEqual(report["ffn_markers"]["worker_ranks"], [0, 1])
+            self.assertEqual(code, 0)
 
     def test_graph_u1_verification_precedes_shutdown_even_with_token_mismatch(self):
         with tempfile.TemporaryDirectory() as temporary:

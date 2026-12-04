@@ -19,16 +19,17 @@ import re
 import struct
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import TypeAlias
+from typing import BinaryIO, TypeAlias
 
 JSONValue: TypeAlias = (
     str | int | float | bool | None | list["JSONValue"] | dict[str, "JSONValue"]
 )
 MAX_HEADER_BYTES = 64 * 1024**2
 HEADER_LENGTH_BYTES = 8
+PRUNED_CHECKPOINT_MANIFEST = "dsv41-pruning.json"
 GIT_TIMEOUT_SECONDS = 10
 VLLM_SOURCE_REVISION = "ced6857afa0ea7b2e3f0846a62e1394e90f15607"
 ASCEND_SOURCE_REVISION = "7e37e29a7803d6897a7113088e2b771f83205bc0"
@@ -226,6 +227,22 @@ def git_identity(directory: Path) -> dict[str, JSONValue]:
     return results
 
 
+def read_safetensors_header(stream: BinaryIO) -> tuple[dict, bytes]:
+    length_bytes = stream.read(HEADER_LENGTH_BYTES)
+    if len(length_bytes) != HEADER_LENGTH_BYTES:
+        raise ValueError(f"truncated safetensors header length: {stream.name}")
+    length = struct.unpack("<Q", length_bytes)[0]
+    if not 0 < length <= MAX_HEADER_BYTES:
+        raise ValueError(f"invalid safetensors header length: {stream.name}")
+    header_bytes = stream.read(length)
+    if len(header_bytes) != length:
+        raise ValueError(f"truncated safetensors header: {stream.name}")
+    header = json.loads(header_bytes)
+    if not isinstance(header, dict):
+        raise ValueError(f"safetensors header must be a JSON object: {stream.name}")
+    return header, header_bytes
+
+
 def inspect_checkpoint(model: Path, profile: PreflightProfile) -> dict[str, JSONValue]:
     """Check fixed config/index and header structure without reading payloads."""
     actual = {
@@ -261,18 +278,8 @@ def inspect_checkpoint(model: Path, profile: PreflightProfile) -> dict[str, JSON
             raise ValueError(f"checkpoint shard must be a relative path: {name!r}")
         shard = model / name
         with shard.open("rb") as stream:
-            length_bytes = stream.read(HEADER_LENGTH_BYTES)
-            if len(length_bytes) != HEADER_LENGTH_BYTES:
-                raise ValueError(f"truncated safetensors header length: {name}")
-            length = struct.unpack("<Q", length_bytes)[0]
-            if not 0 < length <= MAX_HEADER_BYTES:
-                raise ValueError(f"invalid safetensors header length: {name}")
-            header_bytes = stream.read(length)
-            if len(header_bytes) != length:
-                raise ValueError(f"truncated safetensors header: {name}")
-        header = json.loads(header_bytes)
-        if not isinstance(header, dict):
-            raise ValueError(f"checkpoint header must be a JSON object: {name}")
+            header, header_bytes = read_safetensors_header(stream)
+        length = len(header_bytes)
         payload_limit = shard.stat().st_size - HEADER_LENGTH_BYTES - length
         count = 0
         for tensor_name, tensor in header.items():
@@ -332,14 +339,56 @@ def inspect_checkpoint(model: Path, profile: PreflightProfile) -> dict[str, JSON
     }
 
 
+def inspect_pruned_checkpoint(
+    model: Path, parent: PreflightProfile
+) -> dict[str, JSONValue]:
+    manifest = json.loads((model / PRUNED_CHECKPOINT_MANIFEST).read_bytes())
+    if manifest["schema_version"] != 1 or manifest["source_sha256"] != {
+        "config.json": parent.config_sha256,
+        "model.safetensors.index.json": parent.index_sha256,
+    }:
+        raise ValueError("pruned checkpoint manifest has a different source identity")
+    records = manifest["shards"]
+    if not isinstance(records, list) or not 0 < len(records) <= parent.shard_count:
+        raise ValueError("invalid pruned checkpoint shard inventory")
+    profile = replace(
+        parent,
+        config_sha256=manifest["sha256"]["config.json"],
+        index_sha256=manifest["sha256"]["model.safetensors.index.json"],
+        shard_count=len(records),
+    )
+    report = inspect_checkpoint(model, profile)
+    text_config = json.loads((model / "config.json").read_bytes())["text_config"]
+    top_k = text_config["num_experts_per_tok"]
+    source_experts = manifest["source_routed_experts"]
+    retained_experts = manifest["routed_experts"]
+    if (
+        type(source_experts) is not int
+        or type(retained_experts) is not int
+        or not 0 < top_k <= retained_experts < source_experts
+        or text_config["n_routed_experts"] != retained_experts
+        or report["shards"] != records
+    ):
+        raise ValueError("pruned checkpoint expert count or shard headers differ")
+    report.update(
+        kind="pruned",
+        source_sha256=manifest["source_sha256"],
+        routed_experts=retained_experts,
+        source_routed_experts=source_experts,
+        reference_header_hashes_verified=True,
+    )
+    return report
+
+
 def collect_preflight(
     model: Path,
     repo_root: Path,
     *,
     profile: PreflightProfile = DEFAULT_PROFILE,
     expected_python: tuple[int, int] | None = None,
+    pruned_checkpoint: bool = False,
 ) -> dict[str, JSONValue]:
-    """Collect one report using the selected profile's runtime requirements.
+    """Check the checkpoint identity and the selected profile's runtime.
 
     The expected_python override is for CPU fixtures.
     """
@@ -348,7 +397,7 @@ def collect_preflight(
     report: dict[str, JSONValue] = {
         "schema_version": 1,
         "created_utc": datetime.now(timezone.utc).isoformat(),
-        "scope": "A5 eager/U1 A4/F4 candidate preflight; no runtime acceptance",
+        "scope": "A5 checkpoint and runtime source preflight; no runtime acceptance",
         "python": {"executable": sys.executable, "version": sys.version},
         "repo_root": str(repo_root),
         "full_model_qualification": False,
@@ -370,7 +419,8 @@ def collect_preflight(
         )
         errors.append(f"candidate requires Python {supported_versions}")
     try:
-        report["checkpoint"] = checkpoint = inspect_checkpoint(model, profile)
+        inspect = inspect_pruned_checkpoint if pruned_checkpoint else inspect_checkpoint
+        report["checkpoint"] = checkpoint = inspect(model, profile)
         if not checkpoint["passed"]:
             errors.append("checkpoint config/index identity or model family differs")
     except (OSError, ValueError, KeyError, TypeError, struct.error) as error:

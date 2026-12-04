@@ -406,6 +406,86 @@ STOP/ACK、F 自行退出和 A/F 退出码。此模式不传 `--reference-run`�
 
 ## EP + PD
 
+### 单机原生 P 和 AFD D 的裁剪权重验证
+
+`--expert-parallel` 根据设备列表设置本地 DP/EP 规模。此场景的 P 和 D 均为
+`TP1/DP2/EP2`，满足当前 Mooncake 的 P/D 拓扑校验。P 的两个原生 worker
+同时持有 Attention 和各自的 MoE 专家分片，D 的 Attention 和 FFN 分别部署。
+在一台八卡 A5 上使用六张卡，2、3 号卡留空。两套实例各有一组 CPU Engram
+共享表。启动前核对主机 RAM、`/dev/shm` 和模型目录所在文件系统的可用空间。
+P 每卡的显存峰值以裁剪权重冷启动为准。
+
+| 实例 | 原生卡 | A 卡 | F 卡 | HTTP | KV 握手端口 |
+|---|---|---|---|---|---|
+| 原生 P | 0,1 | — | — | 18031 | 14579–14580 |
+| AFD D | — | 4,5 | 6,7 | 19031 | 15579–15580 |
+
+在有原始权重的 A5 容器中运行下列命令。两条命令分别读取原目录的头部和创建新的
+checkpoint。目标目录必须是尚不存在的同级目录。工具保留主模型专家 0–127，
+同步裁量化 scale 和 router 专家轴，重建 safetensors 索引。Attention、
+Engram、共享专家、tokenizer 和 `mtp.*` 草稿权重按原字节复制。这个锁定的
+V4.1 checkpoint 索引没有 `tid2eid`。成品中的 `dsv41-pruning.json` 用于核对
+原始与裁剪 checkpoint 身份、分片大小和头部。
+
+```bash
+DSV41_PRUNED=/home/models/DeepSeek-V4.1-Flash-128E
+"$DSV41_PY" -B tools/diagnostics/prune_dsv41_checkpoint.py \
+  --src "$DSV41_MODEL" --dst "$DSV41_PRUNED" --num-experts 128 --dry-run
+"$DSV41_PY" -B tools/diagnostics/prune_dsv41_checkpoint.py \
+  --src "$DSV41_MODEL" --dst "$DSV41_PRUNED" --num-experts 128
+```
+
+P、D 均使用同一个 `DSV41_PRUNED` 路径和 eager/U1。两个终端
+使用相同的 `DSV41_PY`、`DSV41_VENDOR`、`DSV41_PRUNED` 和
+`DSV41_A5_IP`，其中 `DSV41_A5_IP` 是容器中可供 Mooncake 使用的本机地址。
+两个终端的 `N` 也须相同。设 `N=0` 跑基线，设 `N=1` 核对 DSpark；
+N=1 时原生 P 装载草稿模型，在原生采样与草稿计算完成后发布可传输的草稿 KV。
+在 CANN 9.2.1 / Python 3.12.16 的 A5 容器使用 DS41 临时算子环境时，先加载
+`activate-v030-ds41-probe.sh`。将 `DSV41_VENDOR` 指向已激活且导出
+`aclnnCompressorV2` 的临时 `custom_transformer` 目录。启动器沿用激活脚本
+给出的 vendor 搜索顺序，并从该目录检查算子符号。
+先启动 P。对原生 P，`--attention-devices` 列出运行完整模型的卡。
+`--native-control --pd-role producer` 启动 Ascend 原生 worker，使用
+插件的 Mooncake connector 发布 KV/index 和原始 prompt 的 Engram 历史声明。
+
+```bash
+mkdir -p results
+N=0
+RUN_ROOT=$(mktemp -d "$PWD/results/pruned-native-p-afd-d.XXXXXX")
+printf '%s\n' "$RUN_ROOT" # 在 D 终端设置为同一目录
+"$DSV41_PY" -B tools/diagnostics/run_dsv41_full_checkpoint.py \
+  --model "$DSV41_PRUNED" --transformer-vendor "$DSV41_VENDOR" \
+  --native-control --expert-parallel --pd-role producer --mode eager-u1 --spec-tokens "$N" \
+  --attention-devices 0,1 --kv-ip "$DSV41_A5_IP" \
+  --engine-id dsv41-pruned-p --producer-stop-file "$RUN_ROOT/p.stop" \
+  --attention-stop-signal SIGUSR2 --output-root "$RUN_ROOT/p" --run
+```
+
+P 打印 `P ready` 后，在 D 终端设置上述 `RUN_ROOT` 和 `N` 并运行。
+
+```bash
+"$DSV41_PY" -B tools/diagnostics/run_dsv41_full_checkpoint.py \
+  --model "$DSV41_PRUNED" --transformer-vendor "$DSV41_VENDOR" \
+  --expert-parallel --pd-role consumer --mode eager-u1 --spec-tokens "$N" \
+  --attention-devices 4,5 --ffn-devices 6,7 --kv-ip "$DSV41_A5_IP" \
+  --port-offset 1000 --engine-id dsv41-pruned-d \
+  --prefill-url http://127.0.0.1:18031 --ep-functional-only --trace-pd-tail \
+  --attention-stop-signal SIGUSR2 --output-root "$RUN_ROOT/d" --run
+touch "$RUN_ROOT/p.stop"
+```
+
+D 在 DP1 上依次比较本地 prefill、原生 P DP0 → AFD D DP1 和第二次本地
+prefill 的 219-token 请求。回传 P/D 的 `launch-plan.json`、`preflight.json`、
+`summary.json` 和 D 的
+`pd-tail-trace.json`、三个请求目录、`attention-server.log`。核对同一裁剪
+身份、远端首步 position 218、尾 token、Engram lookback、生成 token 及前三步
+采样前 top-5 logits 的首次差异。KV/index 日志记录传输坐标。保留两套实例的
+退出和设备释放结果。本场景结果覆盖裁剪权重的同机 PD handoff。
+N=1 另核对远端响应中的 `metrics.speculative_decoding` 与诊断中的
+`remote_dspark`，确认实际提议次数和接受、拒绝数量。
+
+### 完整权重双机配置
+
 P 和 D 各使用一个 A4/F4、TP1/DP4/EP4 实例。每个实例的 A/F 在同一台 A5，
 两台机器上的设备号可以相同。首档 P 和 D 均用 eager/U1，加载同一个 checkpoint，
 `N=0`。D 使用 `--ep-functional-only` 运行定向请求矩阵，精度对照留到后续统一验证。
@@ -431,7 +511,7 @@ DSV41_EP_P_STOP="$PWD/results/ep-pd-p-n$N-$(date +%Y%m%d-%H%M%S).stop"
 
 P 打印 `P ready` 后，从 D 节点运行。示例给 D 偏移 1000，D 的 HTTP、
 A/F 和 KV 预检端口分别为 19031、30600–30603 和 15579–15582。
-如果 P/D 在同一台机器，使用互不重叠的两组八卡以及不冲突的端口偏移。
+如果用完整权重在同一台机器运行 P/D，按本示例使用互不重叠的两组八卡以及不冲突的端口偏移。
 调整 P 偏移时，`--prefill-url` 中的端口随之改变。
 
 ```bash

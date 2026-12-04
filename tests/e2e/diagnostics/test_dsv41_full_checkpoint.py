@@ -425,6 +425,117 @@ class TestFullCheckpointPlans(unittest.TestCase):
                     transfer["kv_connector_extra_config"]["decode"]["tp_size"], 4
                 )
 
+    def test_native_ep_producer_uses_native_weights_and_attested_pd(self):
+        driver = load_driver()
+        plan = driver.make_plan(
+            Path("/model"),
+            Path("/vendor"),
+            ROOT,
+            native_control=True,
+            expert_parallel=True,
+            pd_role="producer",
+            attention_devices=(0, 1),
+            attention_stop_signal="SIGUSR2",
+        )
+        self.assertEqual(set(plan["roles"]), {"attention"})
+        self.assertEqual(plan["physical_devices"], [0, 1])
+        self.assertEqual(plan["request_suite"], "pd-producer")
+        settings = plan["roles"]["attention"]
+        argv = settings["argv"]
+        self.assertIn("afd_plugin.entrypoints.dsv41_ep_stack", argv)
+        self.assertEqual(plan["attention_stop_signal"], "SIGUSR2")
+        self.assertEqual(
+            argv[argv.index("--worker-cls") + 1],
+            "vllm_ascend.worker.worker.NPUWorker",
+        )
+        self.assertNotIn("afd", json.loads(argv[argv.index("--additional-config") + 1]))
+        self.assertIn("--enable-expert-parallel", argv)
+        self.assertEqual(
+            argv[argv.index("--engram-config.dp_shared_memory") + 1], "true"
+        )
+        transfer = json.loads(argv[argv.index("--kv-transfer-config") + 1])
+        self.assertEqual(transfer["kv_role"], "kv_producer")
+        self.assertEqual(transfer["kv_connector_module_path"], driver.PD_MODULE)
+        self.assertEqual(
+            transfer["kv_connector_extra_config"],
+            {
+                side: {"tp_size": 1, "dp_size": 2, "pp_size": 1}
+                for side in ("prefill", "decode")
+            },
+        )
+
+    def test_native_producer_with_dspark_selects_a_native_prefix_worker(self):
+        driver = load_driver()
+        plan = driver.make_plan(
+            Path("/model"), Path("/vendor"), ROOT,
+            native_control=True, pd_role="producer", expert_parallel=True,
+            spec_tokens=1, attention_devices=(0, 1),
+        )
+        self.assertEqual(set(plan["roles"]), {"attention"})
+        argv = plan["roles"]["attention"]["argv"]
+        worker = argv[argv.index("--worker-cls") + 1]
+        self.assertEqual(
+            worker,
+            "afd_plugin.v1.worker.npu.dsv41_native_worker."
+            "DSV41NativeEPDSparkPDProducerWorker",
+        )
+        spec = json.loads(argv[argv.index("--speculative-config") + 1])
+        self.assertEqual(spec["num_speculative_tokens"], 1)
+
+    def test_native_producer_rejects_scope_without_ep(self):
+        driver = load_driver()
+        with self.assertRaisesRegex(ValueError, "native PD producer requires TP1"):
+            driver.make_plan(
+                Path("/model"), Path("/vendor"), ROOT,
+                native_control=True, pd_role="producer",
+            )
+
+    def test_ep_pd_launch_plan_uses_the_selected_role_size(self):
+        driver = load_driver()
+        for size, spec_tokens in ((2, 0), (4, 0), (2, 1)):
+            with self.subTest(size=size, spec_tokens=spec_tokens):
+                plan = driver.make_plan(
+                    Path("/model"),
+                    Path("/vendor"),
+                    ROOT,
+                    expert_parallel=True,
+                    pd_role="consumer",
+                    attention_devices=tuple(range(size)),
+                    ffn_devices=tuple(range(size, 2 * size)),
+                    ep_functional_only=True,
+                    trace_pd_tail=True,
+                    spec_tokens=spec_tokens,
+                    port_offset=1000,
+                )
+                self.assertEqual(plan["required_devices"], 2 * size)
+                self.assertEqual(plan["native_dp_size"], size)
+                self.assertEqual(
+                    plan["pd_tail_routing"],
+                    {"prefill_dp_rank": 2 % size, "decode_dp_rank": 1},
+                )
+                kv_base = driver.DEFAULT_KV_PORT + 1000
+                self.assertEqual(
+                    plan["ports"][-size:], list(range(kv_base, kv_base + size))
+                )
+                for settings in plan["roles"].values():
+                    argv = settings["argv"]
+                    for option in (
+                        "--data-parallel-size",
+                        "--data-parallel-size-local",
+                    ):
+                        self.assertEqual(argv[argv.index(option) + 1], str(size))
+                    afd = json.loads(argv[argv.index("--additional-config") + 1])["afd"]
+                    self.assertEqual(afd["num_attention_ranks"], size)
+                    self.assertEqual(afd["num_ffn_ranks"], size)
+                    transfer = json.loads(argv[argv.index("--kv-transfer-config") + 1])
+                    self.assertEqual(
+                        transfer["kv_connector_extra_config"],
+                        {
+                            side: {"tp_size": 1, "dp_size": size, "pp_size": 1}
+                            for side in ("prefill", "decode")
+                        },
+                    )
+
     def test_ep_pd_declares_four_native_replicas_on_both_sides(self):
         driver = load_driver()
         kv_ip = "192.0.2.8"
@@ -1274,10 +1385,35 @@ class TestFullCheckpointRequests(unittest.TestCase):
         )
         self.assertEqual(observed_ranks[12:], ["1"])
 
+    def test_request_matrix_fails_when_fixed_long_request_returns_only_token_one(self):
+        driver = load_driver()
+
+        def reply(request, **kwargs):
+            payload = json.loads(request.data)
+            if payload["stream"]:
+                raw = b'data: {"choices":[{"text":"generated"}]}\n\n'
+            else:
+                data = response(payload["prompt"])
+                if payload["prompt"] == driver.PROMPTS[2]:
+                    data["choices"][0]["token_ids"] = [1] * driver.launch.REQUEST_TOKENS
+                raw = json.dumps(data).encode()
+            stream = io.BytesIO(raw)
+            stream.status = 200
+            return stream
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch("urllib.request.OpenerDirector.open", side_effect=reply),
+        ):
+            directory = Path(temporary)
+            report = driver.run_requests(directory, None, spec_tokens=0, prefill_url=None)
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["error"], "fixed long request returned only token ID 1")
+            self.assertEqual(json.loads((directory / "request-matrix.json").read_bytes()), report)
+
     def test_ep_pd_matrix_pulls_from_the_rotated_prefill_dp_rank(self):
         driver = load_driver()
         prefill_url = "http://127.0.0.1:18131"
-        dp_size = 4
 
         def reply(request, **kwargs):
             payload = json.loads(request.data)
@@ -1292,6 +1428,7 @@ class TestFullCheckpointRequests(unittest.TestCase):
                 }
                 raw = json.dumps(data).encode()
             elif payload["stream"]:
+                self.assertEqual(rank, "1" if dp_size == 2 else None)
                 raw = b'data: {"choices":[{"text":"generated"}]}\n\n'
             else:
                 self.assertEqual(
@@ -1304,21 +1441,29 @@ class TestFullCheckpointRequests(unittest.TestCase):
             stream.status = 200
             return stream
 
-        with (
-            tempfile.TemporaryDirectory() as temporary,
-            patch("urllib.request.OpenerDirector.open", side_effect=reply),
-        ):
-            directory = Path(temporary)
-            report = driver.run_requests(
-                directory,
-                None,
-                spec_tokens=0,
-                prefill_url=prefill_url,
-                data_parallel_size=dp_size,
-            )
-            routing = directory / "request-12" / "prefill-routing.json"
-            self.assertEqual(json.loads(routing.read_bytes()), {"dp_rank": 2})
-        self.assertTrue(report["passed"])
+        for dp_size in (2, 4):
+            with (
+                self.subTest(dp_size=dp_size),
+                tempfile.TemporaryDirectory() as temporary,
+                patch("urllib.request.OpenerDirector.open", side_effect=reply),
+            ):
+                directory = Path(temporary)
+                report = driver.run_requests(
+                    directory,
+                    None,
+                    spec_tokens=0,
+                    prefill_url=prefill_url,
+                    data_parallel_size=dp_size,
+                )
+                self.assertTrue(report["passed"])
+                self.assertEqual(len(report["requests"]), 3 * dp_size + 1)
+                routing = directory / f"request-{3 * dp_size:02d}" / "prefill-routing.json"
+                self.assertEqual(json.loads(routing.read_bytes()), {"dp_rank": 2 % dp_size})
+                if dp_size == 2:
+                    self.assertEqual(
+                        (directory / "cancel-routing.json").read_bytes(),
+                        (directory / "request-03/request-routing.json").read_bytes(),
+                    )
 
 
 if __name__ == "__main__":
