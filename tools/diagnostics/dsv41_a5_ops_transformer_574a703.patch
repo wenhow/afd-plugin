@@ -1,0 +1,53 @@
+diff --git a/torch_extension/setup.py b/torch_extension/setup.py
+--- a/torch_extension/setup.py
++++ b/torch_extension/setup.py
+@@ -188,8 +188,6 @@
+
+     is_experimental = cat == "experimental"
+     if is_experimental and not _enable_experimental:
+-        continue
+-    if not is_experimental and _enable_experimental:
+         continue
+
+     cat_init_src = os.path.join(cat_path, "__init__.py")
+diff --git a/experimental/attention/quant_lightning_indexer_dsl/torch_extension/quant_lightning_indexer.py b/experimental/attention/quant_lightning_indexer_dsl/torch_extension/quant_lightning_indexer.py
+--- a/experimental/attention/quant_lightning_indexer_dsl/torch_extension/quant_lightning_indexer.py
++++ b/experimental/attention/quant_lightning_indexer_dsl/torch_extension/quant_lightning_indexer.py
+@@ -189,7 +189,7 @@
+     candidate_block_size=-1,
+ ):
+     """Run the CANNBotDSL QLI kernel through the Torch NPU dispatcher."""
+-    from ops.quant_lightning_indexer import (
++    from ops.quant_lightning_indexer_dsl import (
+         quant_lightning_indexer as dsl_quant_lightning_indexer,
+     )
+
+@@ -242,7 +242,7 @@
+     candidate_topk_blocks=-1,
+     candidate_block_size=-1,
+ ):
+-    from ops.quant_lightning_indexer_metadata import (
++    from ops.quant_lightning_indexer_metadata_dsl import (
+         quant_lightning_indexer_metadata as dsl_metadata,
+     )
+
+diff --git a/experimental/attention/quant_sparse_lightning_indexer_dsl/torch_extension/quant_sparse_lightning_indexer.py b/experimental/attention/quant_sparse_lightning_indexer_dsl/torch_extension/quant_sparse_lightning_indexer.py
+--- a/experimental/attention/quant_sparse_lightning_indexer_dsl/torch_extension/quant_sparse_lightning_indexer.py
++++ b/experimental/attention/quant_sparse_lightning_indexer_dsl/torch_extension/quant_sparse_lightning_indexer.py
+@@ -154,7 +154,7 @@
+     return_value=False,
+ ):
+     """Run the CANNBotDSL QSLI kernel through the Torch NPU dispatcher."""
+-    from ops.quant_sparse_lightning_indexer import (
++    from ops.quant_sparse_lightning_indexer_dsl import (
+         quant_sparse_lightning_indexer as dsl_quant_sparse_lightning_indexer,
+     )
+
+@@ -209,6 +209,6 @@
+     layout_q="TND",
+     layout_k="TND",
+ ):
+-    from ops.quant_sparse_lightning_indexer_metadata import (
++    from ops.quant_sparse_lightning_indexer_metadata_dsl import (
+         quant_sparse_lightning_indexer_metadata as dsl_metadata,
+     )

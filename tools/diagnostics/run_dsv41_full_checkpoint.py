@@ -55,7 +55,6 @@ DEFAULT_KV_PORT = 14579
 TP4_HEAD_ADAPTER = "tp4-query-16-to-64-v1"
 FULL_CHECKPOINT_PROFILE = replace(
     DEFAULT_PROFILE,
-    supported_python=((3, 11), (3, 12)),
     sources=DEFAULT_PROFILE.sources
     + (
         SourceIdentity(

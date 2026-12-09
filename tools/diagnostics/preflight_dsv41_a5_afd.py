@@ -41,6 +41,7 @@ REQUIRED_PACKAGES = (
     "fastapi",
     "vllm-afd-plugin",
 )
+REQUIRED_OPERATOR_MODULES = ("cann_ops_transformer", "custom_ops")
 REQUIRED_PLUGINS = (
     ("afd", "afd_plugin:register_afd"),
     ("ascend_model", "vllm_ascend:register_model"),
@@ -63,7 +64,7 @@ class PreflightProfile:
     index_sha256: str
     shard_count: int
     sources: tuple[SourceIdentity, ...]
-    supported_python: tuple[tuple[int, int], ...] = ((3, 11),)
+    supported_python: tuple[tuple[int, int], ...] = ((3, 11), (3, 12))
 
 
 # Both bounded source closures match .agents/dsv41/sources.lock.json.
@@ -446,6 +447,11 @@ def collect_preflight(
     for name, value in REQUIRED_PLUGINS:
         if plugins.get(name) != value:
             errors.append(f"plugin entry point differs: {name}")
+
+    for name in REQUIRED_OPERATOR_MODULES:
+        if importlib.util.find_spec(name) is None:
+            errors.append(f"missing A5 operator module: {name}")
+
     roots: dict[str, Path] = {}
     for name in ("afd_plugin", "vllm", "vllm_ascend"):
         # Only top-level lookup: never execute package __init__ or import a child.
