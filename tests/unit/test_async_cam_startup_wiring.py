@@ -475,7 +475,9 @@ def test_separate_owners_construct_and_load_without_cross_graph_pool(
     monkeypatch.setattr(
         runtime, "create_deferred_afd_npu_profiler", lambda *a, **k: None
     )
-    connector, device, model = object(), SimpleNamespace(type="npu"), object()
+    connector = SimpleNamespace(role_rank=0)
+    device = SimpleNamespace(type="npu")
+    model = object()
     connector_name = "CAMAsyncAFDConnector" if async_connector else "CAMP2pAFDConnector"
     config = npu_vllm_config(role="ffn", connector=connector_name, rank=0)
     config.model_config.enforce_eager = False
